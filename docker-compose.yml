@@ -1,0 +1,16 @@
+services:
+  ghost-cache:
+    build: .
+    container_name: cookies-ghost-cache
+    ports:
+      - "5000:5000"
+    environment:
+      PORT: "5000"
+      DB_PATH: /data/ghost_cache.db
+      CTF_FLAG: ${CTF_FLAG:?Set CTF_FLAG before starting}
+    volumes:
+      - ghost-data:/data
+    restart: unless-stopped
+
+volumes:
+  ghost-data:

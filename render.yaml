@@ -1,0 +1,11 @@
+services:
+  - type: web
+    name: cookies-ghost-in-the-cache
+    runtime: docker
+    plan: free
+    healthCheckPath: /health
+    envVars:
+      - key: CTF_FLAG
+        sync: false
+      - key: DB_PATH
+        value: /tmp/ghost_cache.db
