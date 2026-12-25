@@ -1,4 +1,3 @@
-
 import hashlib
 import os
 import sqlite3
@@ -7,13 +6,8 @@ import time
 from collections import OrderedDict
 from urllib.parse import unquote
 
-from flask import (
-    Flask,
-    jsonify,
-    make_response,
-    render_template_string,
-    request,
-)
+from flask import Flask, jsonify, request
+
 
 app = Flask(__name__)
 
@@ -21,129 +15,126 @@ DB_PATH = os.environ.get("DB_PATH", "data/ghost_cache.db")
 
 CACHE = OrderedDict()
 CACHE_LOCK = threading.RLock()
+
 CACHE_TTL = 90
 CACHE_LIMIT = 256
 
-EVIDENCE = {
-    "fragment_a": "cache",
-    "fragment_b": "shadows",
-    "fragment_c": "reveal",
-    "fragment_d": "the_truth",
+IDENTITY_HEADER = "X-Identity"
+SCOPE_HEADER = "X-Cache-Scope"
+
+# The evidence is deliberately distributed across separate records.
+# Do not expose the assembled flag through a public endpoint.
+RECORDS = {
+    "public": {
+        "value": "NEXUS public record. Node status normal.",
+        "version": 1,
+        "scope": "public",
+    },
+    "archive": {
+        "value": (
+            "NEXUS RECOVERY INDEX\n"
+            "--------------------------------\n"
+            "fragment_a = blue\n"
+            "fragment_b = amber\n"
+            "fragment_c = green\n"
+            "fragment_d = violet\n"
+            "--------------------------------\n"
+            "Recover each fragment from its assigned cache partition.\n"
+            "Use the revision ledger to establish reconstruction order."
+        ),
+        "version": 3,
+        "scope": "archive",
+    },
+    "fragment_a": {
+        "value": "cache",
+        "version": 1,
+        "scope": "blue",
+    },
+    "fragment_b": {
+        "value": "shadows",
+        "version": 2,
+        "scope": "amber",
+    },
+    "fragment_c": {
+        "value": "reveal",
+        "version": 3,
+        "scope": "green",
+    },
+    "fragment_d": {
+        "value": "the_truth",
+        "version": 4,
+        "scope": "violet",
+    },
 }
 
-ALLOWED_RECORDS = (
-    "public",
-    "archive",
-    "fragment_a",
-    "fragment_b",
-    "fragment_c",
-    "fragment_d",
-)
-
-PAGE = """
-<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="UTF-8">
-<meta name="viewport" content="width=device-width, initial-scale=1">
-<title>NEXUS CACHE | Ghost Node</title>
-<style>
-* { box-sizing: border-box; }
-body {
-    background: #0b111a;
-    color: #dce6f2;
-    font-family: Consolas, monospace;
-    margin: 0;
-    padding: 45px 20px;
-}
-main {
-    max-width: 900px;
-    margin: auto;
-    border: 1px solid #344254;
-    border-radius: 12px;
-    padding: 35px;
-    background: #141e2b;
-}
-h1 { color: #8ee6c4; letter-spacing: 4px; }
-code {
-    color: #a9e9d0;
-    background: #080e15;
-    padding: 5px;
-}
-.muted { color: #91a0b2; }
-hr { border-color: #344254; margin: 25px 0; }
-</style>
-</head>
-<body>
-<main>
-<p class="muted">NEXUS CACHE / INTERNAL SERVICE STATUS</p>
-<h1>GHOST CACHE NODE</h1>
-<p>Cache node operational.</p>
-<p>Identity: <code>{{ identity }}</code></p>
-<hr>
-<p>Public reporting interface:</p>
-<code>/api/report?account=guest</code>
-<p class="muted">
-Some records may not reflect the current origin state.
-</p>
-<p class="muted">Incident reference: NX-44/SHADOW</p>
-</main>
-</body>
-</html>
-"""
+ALLOWED_RECORDS = frozenset(RECORDS)
 
 
-def db():
+def get_db():
     directory = os.path.dirname(DB_PATH)
-
     if directory:
         os.makedirs(directory, exist_ok=True)
 
-    conn = sqlite3.connect(DB_PATH)
-    conn.row_factory = sqlite3.Row
-    return conn
+    connection = sqlite3.connect(DB_PATH)
+    connection.row_factory = sqlite3.Row
+    return connection
 
 
 def init_db():
-    conn = db()
-
-    conn.execute("""
-        CREATE TABLE IF NOT EXISTS records (
-            record_id TEXT PRIMARY KEY,
-            record_value TEXT NOT NULL,
-            version INTEGER NOT NULL
-        )
-    """)
-
-    defaults = [
-        ("public", "NEXUS public record. Node status normal.", 1),
-        ("archive", "Archive record NX-44. Revision 3.", 3),
-        ("fragment_a", EVIDENCE["fragment_a"], 1),
-        ("fragment_b", EVIDENCE["fragment_b"], 2),
-        ("fragment_c", EVIDENCE["fragment_c"], 3),
-        ("fragment_d", EVIDENCE["fragment_d"], 4),
-    ]
-
-    for item in defaults:
-        conn.execute(
-            "INSERT OR REPLACE INTO records VALUES (?, ?, ?)",
-            item,
+    with get_db() as connection:
+        connection.execute(
+            """
+            CREATE TABLE IF NOT EXISTS records (
+                record_id TEXT PRIMARY KEY,
+                record_value TEXT NOT NULL,
+                version INTEGER NOT NULL,
+                required_scope TEXT NOT NULL
+            )
+            """
         )
 
-    conn.commit()
-    conn.close()
+        for record_id, record in RECORDS.items():
+            connection.execute(
+                """
+                INSERT INTO records (
+                    record_id,
+                    record_value,
+                    version,
+                    required_scope
+                )
+                VALUES (?, ?, ?, ?)
+                ON CONFLICT(record_id) DO UPDATE SET
+                    record_value = excluded.record_value,
+                    version = excluded.version,
+                    required_scope = excluded.required_scope
+                """,
+                (
+                    record_id,
+                    record["value"],
+                    record["version"],
+                    record["scope"],
+                ),
+            )
 
 
-def identity():
-    return request.headers.get("X-Identity", "guest")
+def normalize_cache_component(value):
+    """
+    Normalize the gateway-side cache component.
 
-
-def raw_parameters():
-    return request.query_string.decode("latin-1")
+    The gateway and origin intentionally do not interpret duplicate
+    query parameters in the same way.
+    """
+    value = unquote(unquote(str(value)))
+    return value.strip().lower()
 
 
 def gateway_values(name):
     return request.args.getlist(name)
+
+
+def gateway_value(name, default=""):
+    values = gateway_values(name)
+    return values[0] if values else default
 
 
 def origin_value(name, default=""):
@@ -151,101 +142,144 @@ def origin_value(name, default=""):
     return values[-1] if values else default
 
 
-def normalize_cache_component(value):
-    return unquote(unquote(value)).strip().lower()
+def identity():
+    return request.headers.get(IDENTITY_HEADER, "guest").strip().lower()
 
 
-def cache_key():
-    values = gateway_values("account")
-    account = values[0] if values else "guest"
-
-    scope = request.headers.get("X-Cache-Scope", "public")
-
-    return (
-        "report:"
-        + scope
-        + ":"
-        + normalize_cache_component(account)
+def requested_scope():
+    return normalize_cache_component(
+        request.headers.get(SCOPE_HEADER, "public")
     )
 
 
+def cache_key():
+    account = normalize_cache_component(
+        gateway_value("account", "guest")
+    )
+    scope = requested_scope()
+
+    # Identity is not part of this cache key.
+    # The report handler still applies its identity gate.
+    return account, scope
+
+
 def cache_get(key):
-    now = time.time()
+    now = time.monotonic()
 
     with CACHE_LOCK:
-        item = CACHE.get(key)
+        entry = CACHE.get(key)
 
-        if item is None:
+        if entry is None:
             return None
 
-        if now >= item["expires"]:
-            CACHE.pop(key, None)
+        expires_at, payload = entry
+
+        if now >= expires_at:
+            del CACHE[key]
             return None
 
         CACHE.move_to_end(key)
-        return dict(item["payload"])
+        return payload.copy()
 
 
 def cache_put(key, payload):
     with CACHE_LOCK:
-        CACHE[key] = {
-            "expires": time.time() + CACHE_TTL,
-            "payload": dict(payload),
-        }
-
+        CACHE[key] = (
+            time.monotonic() + CACHE_TTL,
+            payload.copy(),
+        )
         CACHE.move_to_end(key)
 
         while len(CACHE) > CACHE_LIMIT:
             CACHE.popitem(last=False)
 
 
-def fetch_record(record_id):
-    conn = db()
+def load_record(record_id):
+    with get_db() as connection:
+        row = connection.execute(
+            """
+            SELECT record_id, record_value, version, required_scope
+            FROM records
+            WHERE record_id = ?
+            """,
+            (record_id,),
+        ).fetchone()
 
-    row = conn.execute(
-        """
-        SELECT record_id, record_value, version
-        FROM records
-        WHERE record_id = ?
-        """,
-        (record_id,),
-    ).fetchone()
-
-    conn.close()
-
-    if row is None:
-        return None
-
-    return {
-        "id": row["record_id"],
-        "value": row["record_value"],
-        "version": row["version"],
-    }
+    return dict(row) if row else None
 
 
-def json_response(payload, status=200, cache_status=None):
-    response = make_response(jsonify(payload), status)
+def record_digest(value):
+    return hashlib.sha256(value.encode("utf-8")).hexdigest()
 
-    if cache_status:
-        response.headers["X-Cache"] = cache_status
 
-    response.headers["Cache-Control"] = "no-store"
-    response.headers["X-Node"] = "nexus-edge-04"
+def scope_fingerprint(scope):
+    return hashlib.sha256(scope.encode("utf-8")).hexdigest()[:12]
 
-    return response
+
+def json_error(message, status):
+    return jsonify({"error": message}), status
 
 
 @app.get("/")
-def index():
-    return render_template_string(PAGE, identity=identity())
+def home():
+    return """
+    <!doctype html>
+    <html lang="en">
+    <head>
+        <meta charset="utf-8">
+        <meta name="viewport" content="width=device-width, initial-scale=1">
+        <title>NEXUS CACHE | Ghost Node</title>
+        <style>
+            * { box-sizing: border-box; }
+            body {
+                margin: 0;
+                min-height: 100vh;
+                display: grid;
+                place-items: center;
+                background: #080d16;
+                color: #dce8f7;
+                font-family: Consolas, monospace;
+            }
+            main {
+                width: min(760px, 92vw);
+                padding: 36px;
+                border: 1px solid #26364c;
+                background: #101a29;
+                box-shadow: 0 20px 80px #0008;
+            }
+            h1 {
+                margin-top: 0;
+                color: #78d8ff;
+                letter-spacing: 5px;
+            }
+            .status { color: #73e6a1; }
+            p { line-height: 1.8; color: #a9bad0; }
+            code { color: #ffd479; }
+            a { color: #78d8ff; }
+        </style>
+    </head>
+    <body>
+        <main>
+            <h1>NEXUS CACHE</h1>
+            <p class="status">● GHOST NODE OPERATIONAL</p>
+            <p>
+                The reporting gateway is responding.
+                Internal records remain subject to access controls.
+            </p>
+            <p>Incident reference: <code>NX-44</code></p>
+            <p>Gateway: <a href="/api/diagnostics">diagnostics</a></p>
+        </main>
+    </body>
+    </html>
+    """
 
 
 @app.get("/health")
 def health():
-    return jsonify(
-        status="ok",
-        service="nexus-cache",
-    )
+    return jsonify({
+        "status": "healthy",
+        "service": "nexus-cache",
+    })
 
 
 @app.get("/robots.txt")
@@ -253,154 +287,176 @@ def robots():
     return (
         "User-agent: *\n"
         "Disallow: /internal/\n"
-        "Disallow: /api/diagnostics\n"
         "Disallow: /api/ledger\n",
         200,
-        {"Content-Type": "text/plain"},
+        {"Content-Type": "text/plain; charset=utf-8"},
     )
 
 
 @app.get("/api/diagnostics")
 def diagnostics():
-    if identity() != "guest":
-        return json_response({"error": "forbidden"}, 403)
+    values = gateway_values("account")
 
-    return json_response({
-        "node": "nexus-edge-04",
-        "cache": "regional",
-        "normalizer": "legacy-v2",
-        "origin": "records-primary",
-        "incident": "NX-44/SHADOW",
-        "note": "The edge and origin do not share a parser.",
+    return jsonify({
+        "node": "NEXUS-GHOST-44",
+        "incident": "NX-44",
+        "gateway": {
+            "parameter": "account",
+            "received_values": len(values),
+            "cache_interpretation": "first value",
+            "origin_interpretation": "last value",
+        },
+        "cache": {
+            "key_components": [
+                "normalized account",
+                SCOPE_HEADER,
+            ],
+            "ttl_seconds": CACHE_TTL,
+        },
+        "origin": {
+            "identity_header": IDENTITY_HEADER,
+            "default_identity": "guest",
+        },
     })
 
 
 @app.get("/api/ledger")
 def ledger():
-    if identity() != "guest":
-        return json_response({"error": "forbidden"}, 403)
+    entries = []
 
-    return json_response({
+    with get_db() as connection:
+        rows = connection.execute(
+            """
+            SELECT record_id, version, required_scope
+            FROM records
+            ORDER BY version ASC, record_id ASC
+            """
+        ).fetchall()
+
+    for row in rows:
+        entries.append({
+            "record_id": row["record_id"],
+            "revision": row["version"],
+            "scope_fingerprint": scope_fingerprint(
+                row["required_scope"]
+            ),
+        })
+
+    return jsonify({
         "ledger": "NX-44",
-        "entries": [
-            {"revision": 1, "state": "published"},
-            {"revision": 2, "state": "superseded"},
-            {"revision": 3, "state": "recovered"},
-            {"revision": 4, "state": "sealed"},
-        ],
-        "integrity": "partial",
-        "note": "Revision numbers are not cache generations.",
+        "ordering": "ascending revision",
+        "records": entries,
+    })
+
+
+@app.get("/api/record/<record_id>")
+def record_metadata(record_id):
+    record_id = record_id.strip().lower()
+
+    if record_id not in ALLOWED_RECORDS:
+        return json_error("record not found", 404)
+
+    record = load_record(record_id)
+
+    if record is None:
+        return json_error("record not found", 404)
+
+    return jsonify({
+        "id": record["record_id"],
+        "revision": record["version"],
+        "digest": record_digest(record["record_value"]),
+        "scope_fingerprint": scope_fingerprint(
+            record["required_scope"]
+        ),
     })
 
 
 @app.get("/api/report")
 def report():
     if identity() != "guest":
-        return json_response({"error": "unknown identity"}, 403)
+        return json_error("identity not permitted", 403)
 
     key = cache_key()
 
-    diagnostic = request.args.get("mode", "") == "inspect"
+    # A matching cache entry takes precedence over origin resolution.
+    cached = cache_get(key)
 
-    if not diagnostic:
-        cached = cache_get(key)
+    if cached is not None:
+        return jsonify({
+            "status": "HIT",
+            "source": "cache",
+            "record": cached["record_id"],
+            "revision": cached["version"],
+            "value": cached["value"],
+            "digest": cached["digest"],
+        })
 
-        if cached is not None:
-            return json_response(cached, cache_status="HIT")
+    # The gateway's first value determines the cache key.
+    # The origin's last value determines the requested record.
+    origin_record_id = normalize_cache_component(
+        unquote(origin_value("account", "guest"))
+    )
 
-    selected = origin_value("account", "guest")
-    selected = unquote(selected).strip().lower()
+    if origin_record_id == "guest":
+        origin_record_id = "public"
 
-    if selected == "guest":
-        selected = "public"
+    if origin_record_id not in ALLOWED_RECORDS:
+        return json_error("record not found", 404)
 
-    if selected not in ALLOWED_RECORDS:
-        return json_response(
-            {"error": "record not found"},
-            404,
-        )
-
-    record = fetch_record(selected)
+    record = load_record(origin_record_id)
 
     if record is None:
-        return json_response(
-            {"error": "record not found"},
-            404,
-        )
+        return json_error("record not found", 404)
+
+    scope = requested_scope()
+
+    if scope != record["required_scope"]:
+        return json_error("scope mismatch", 403)
 
     payload = {
-        "record": record["id"],
-        "value": record["value"],
-        "revision": record["version"],
-        "node": "records-primary",
+        "record_id": record["record_id"],
+        "version": record["version"],
+        "value": record["record_value"],
+        "digest": record_digest(record["record_value"]),
     }
 
     cache_put(key, payload)
 
-    if diagnostic:
-        request_id = hashlib.sha256(
-            raw_parameters().encode()
-        ).hexdigest()[:12]
-
-        return json_response(
-            {
-                "status": "origin refresh complete",
-                "request_id": request_id,
-            },
-            cache_status="BYPASS",
-        )
-
-    return json_response(payload, cache_status="MISS")
-
-
-@app.get("/api/record/<record_id>")
-def record(record_id):
-    if identity() != "guest":
-        return json_response({"error": "forbidden"}, 403)
-
-    if record_id not in ALLOWED_RECORDS:
-        return json_response({"error": "not found"}, 404)
-
-    record_data = fetch_record(record_id)
-
-    if record_data is None:
-        return json_response({"error": "not found"}, 404)
-
-    return json_response({
-        "id": record_data["id"],
-        "revision": record_data["version"],
-        "digest": hashlib.sha256(
-            record_data["value"].encode()
-        ).hexdigest(),
-        "status": "available",
+    # The origin response confirms that the entry was committed,
+    # but the record value is only returned by a later cache hit.
+    return jsonify({
+        "status": "MISS",
+        "source": "origin",
+        "record": record["record_id"],
+        "revision": record["version"],
+        "message": "Origin response committed. Retrieve the cached record.",
     })
 
 
 @app.get("/internal/status")
 def internal_status():
-    if identity() != "guest":
-        return json_response({"error": "forbidden"}, 403)
+    with CACHE_LOCK:
+        cache_size = len(CACHE)
 
-    return json_response({
-        "service": "records-primary",
-        "cache_ttl": CACHE_TTL,
+    return jsonify({
+        "node": "NEXUS-GHOST-44",
+        "cache_entries": cache_size,
         "cache_limit": CACHE_LIMIT,
-        "cache_scope_header": "X-Cache-Scope",
-        "warning": "Do not assume cache identity equals origin identity.",
+        "ttl_seconds": CACHE_TTL,
+        "scope_header": SCOPE_HEADER,
+        "known_scopes": sorted({
+            record["scope"] for record in RECORDS.values()
+        }),
     })
 
 
 @app.errorhandler(404)
 def not_found(_error):
-    return json_response({"error": "not found"}, 404)
+    return json_error("not found", 404)
 
 
 init_db()
 
 
 if __name__ == "__main__":
-    app.run(
-        host="127.0.0.1",
-        port=int(os.environ.get("PORT", "5000")),
-        debug=False,
-    )
+    app.run(host="0.0.0.0", port=int(os.environ.get("PORT", "5000")))
