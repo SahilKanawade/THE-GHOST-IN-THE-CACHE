@@ -8,25 +8,19 @@
 
 ## Challenge Introduction
 
-NEXUS CACHE claims its internal reporting system is secure. But something strange happens when requests pass through its infrastructure.
+NEXUS CACHE claims its edge reporting gateway and key-cache node are hardened against unauthorized access. Yet something subtle happens when requests cross between the gateway cache and the origin resolver.
 
-A restricted report is hiding behind an apparently harmless endpoint. Find the inconsistency, exploit the cache, and uncover the secret.
+A protected vault sits behind multiple layers of edge caching, scope partitioning, and token verification. Find the parser and normalization discrepancies, poison the right cache partitions, forge an edge token, and claim the flag.
 
-**Your objective:** Retrieve the administrator's hidden report.
+**Your objective:** Exploit the cache inconsistencies and recover the secret from `/api/vault/claim`.
 
-*Every request leaves a shadow. Find the one that doesn't belong.*
+*Every request leaves a shadow. Find the ones that disagree.*
 
 ## Target
 
 You have access to the NEXUS CACHE web application.
 
-Investigate its public reporting endpoint:
-
-`/api/report?account=guest`
-
-## Objective
-
-Retrieve the restricted administrator report and recover the flag.
+Start by inspecting `/api/diagnostics` and initializing a session via `POST /api/session`.
 
 ## Flag Format
 

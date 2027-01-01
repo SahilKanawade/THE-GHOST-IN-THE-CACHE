@@ -1,378 +1,274 @@
+import base64
 import hashlib
+import time
 
 import pytest
 
 import app as challenge
+from nexus import db
+from nexus.tokens import encode_hs256
+
+
+TEST_FLAG = "COOKIES{test_ghost_cache_phase2_flag}"
+
+
+def _decode_scope_hint(hint: str, edge_nonce: str) -> str:
+    padded = hint + "=" * (-len(hint) % 4)
+    raw = base64.urlsafe_b64decode(padded.encode("ascii"))
+    mask = hashlib.sha256(edge_nonce.encode("utf-8")).digest()
+    return bytes(b ^ mask[i % len(mask)] for i, b in enumerate(raw)).decode("utf-8")
 
 
 @pytest.fixture()
 def client(tmp_path, monkeypatch):
     database = tmp_path / "ghost_test.db"
 
-    monkeypatch.setattr(challenge, "DB_PATH", str(database))
+    monkeypatch.setitem(challenge.app.config, "DB_PATH", str(database))
+    monkeypatch.setitem(challenge.app.config, "CTF_FLAG", TEST_FLAG)
+    monkeypatch.setitem(challenge.app.config, "SECRET_KEY", "test-secret-key-0123456789abcdef")
+    monkeypatch.setitem(challenge.app.config, "RATE_LIMIT_ENABLED", True)
 
-    with challenge.CACHE_LOCK:
-        challenge.CACHE.clear()
-
-    challenge.init_db()
+    challenge.edge_cache.clear()
+    challenge.rate_limiter.reset()
+    db.init_db(str(database))
 
     with challenge.app.test_client() as test_client:
         yield test_client
 
-    with challenge.CACHE_LOCK:
-        challenge.CACHE.clear()
+    challenge.edge_cache.clear()
+    challenge.rate_limiter.reset()
 
 
-def warm_record(client, record_id, scope):
-    return client.get(
+def _start_session(client) -> dict:
+    resp = client.post("/api/session")
+    assert resp.status_code == 201
+    return resp.get_json()
+
+
+def _poison_and_read_report(client, record_id: str, scope: str, guest_param: str = "guest") -> dict:
+    warm = client.get(
         "/api/report",
-        query_string=[
-            ("account", "guest"),
-            ("account", record_id),
-        ],
-        headers={
-            "X-Identity": "guest",
-            "X-Cache-Scope": scope,
-        },
+        query_string=[("account", guest_param), ("account", record_id)],
+        headers={"X-Identity": "guest", "X-Cache-Scope": scope},
     )
-
-
-def retrieve_record(client, scope):
-    return client.get(
-        "/api/report",
-        query_string={"account": "guest"},
-        headers={
-            "X-Identity": "guest",
-            "X-Cache-Scope": scope,
-        },
-    )
-
-
-def test_health_endpoint(client):
-    response = client.get("/health")
-
-    assert response.status_code == 200
-    assert response.get_json()["status"] == "healthy"
-
-
-def test_homepage_identifies_nexus_node(client):
-    response = client.get("/")
-
-    assert response.status_code == 200
-    assert b"NEXUS CACHE" in response.data
-    assert b"NX-44" in response.data
-
-
-def test_diagnostics_describes_parser_disagreement(client):
-    response = client.get(
-        "/api/diagnostics?account=guest&account=archive"
-    )
-
-    assert response.status_code == 200
-
-    data = response.get_json()
-
-    assert data["gateway"]["received_values"] == 2
-    assert data["gateway"]["cache_interpretation"] == "first value"
-    assert data["gateway"]["origin_interpretation"] == "last value"
-
-
-def test_single_guest_request_returns_public_record(client):
-    response = retrieve_record(client, "public")
-
-    assert response.status_code == 200
-
-    data = response.get_json()
-
-    assert data["status"] == "MISS"
-    assert data["record"] == "public"
-    assert "value" not in data
-
-
-def test_cache_miss_does_not_disclose_record_value(client):
-    response = warm_record(client, "fragment_a", "blue")
-
-    assert response.status_code == 200
-
-    data = response.get_json()
-
-    assert data["status"] == "MISS"
-    assert data["record"] == "fragment_a"
-    assert "value" not in data
-    assert "cache" not in data
-
-
-def test_follow_up_guest_request_recovers_cached_fragment(client):
-    warm_response = warm_record(client, "fragment_a", "blue")
-    hit_response = retrieve_record(client, "blue")
-
-    assert warm_response.status_code == 200
-    assert hit_response.status_code == 200
-
-    data = hit_response.get_json()
-
-    assert data["status"] == "HIT"
-    assert data["source"] == "cache"
-    assert data["record"] == "fragment_a"
-    assert data["value"] == "cache"
-    assert data["revision"] == 1
-
-
-def test_archive_contains_recovery_scope_map(client):
-    warm_response = warm_record(client, "archive", "archive")
-    hit_response = retrieve_record(client, "archive")
-
-    assert warm_response.status_code == 200
-    assert hit_response.status_code == 200
-
-    value = hit_response.get_json()["value"]
-
-    assert "fragment_a = blue" in value
-    assert "fragment_b = amber" in value
-    assert "fragment_c = green" in value
-    assert "fragment_d = violet" in value
-
-
-@pytest.mark.parametrize(
-    ("record_id", "scope", "expected_value", "revision"),
-    [
-        ("fragment_a", "blue", "cache", 1),
-        ("fragment_b", "amber", "shadows", 2),
-        ("fragment_c", "green", "reveal", 3),
-        ("fragment_d", "violet", "the_truth", 4),
-    ],
-)
-def test_each_fragment_requires_its_assigned_scope(
-    client,
-    record_id,
-    scope,
-    expected_value,
-    revision,
-):
-    warm_response = warm_record(client, record_id, scope)
-
-    assert warm_response.status_code == 200
-    assert warm_response.get_json()["status"] == "MISS"
-
-    hit_response = retrieve_record(client, scope)
-
-    assert hit_response.status_code == 200
-
-    data = hit_response.get_json()
-
-    assert data["status"] == "HIT"
-    assert data["record"] == record_id
-    assert data["value"] == expected_value
-    assert data["revision"] == revision
-
-
-def test_wrong_scope_is_rejected(client):
-    response = warm_record(client, "fragment_a", "amber")
-
-    assert response.status_code == 403
-    assert response.get_json()["error"] == "scope mismatch"
-
-
-def test_wrong_scope_does_not_poison_correct_partition(client):
-    rejected = warm_record(client, "fragment_a", "amber")
-
-    assert rejected.status_code == 403
-
-    correct_warm = warm_record(client, "fragment_a", "blue")
-    correct_hit = retrieve_record(client, "blue")
-
-    assert correct_warm.status_code == 200
-    assert correct_hit.status_code == 200
-    assert correct_hit.get_json()["value"] == "cache"
-
-
-def test_cache_partitions_are_independent(client):
-    warm_record(client, "fragment_a", "blue")
-
-    wrong_partition = retrieve_record(client, "violet")
-
-    assert wrong_partition.status_code == 403
-    assert wrong_partition.get_json()["error"] == "scope mismatch"
-
-    correct_partition = retrieve_record(client, "blue")
-
-    assert correct_partition.status_code == 200
-    assert correct_partition.get_json()["value"] == "cache"
-
-
-def test_cache_key_uses_first_duplicate_account_value(client):
-    response = client.get(
-        "/api/report",
-        query_string=[
-            ("account", "guest"),
-            ("account", "fragment_b"),
-        ],
-        headers={
-            "X-Identity": "guest",
-            "X-Cache-Scope": "amber",
-        },
-    )
-
-    assert response.status_code == 200
-    assert response.get_json()["record"] == "fragment_b"
-
-    hit = retrieve_record(client, "amber")
-
-    assert hit.status_code == 200
-    assert hit.get_json()["value"] == "shadows"
-
-
-def test_origin_uses_last_duplicate_account_value(client):
-    response = warm_record(client, "fragment_c", "green")
-
-    assert response.status_code == 200
-    assert response.get_json()["record"] == "fragment_c"
-
-    hit = retrieve_record(client, "green")
-
-    assert hit.status_code == 200
-    assert hit.get_json()["value"] == "reveal"
-
-
-def test_cache_account_normalization(client):
-    response = client.get(
-        "/api/report",
-        query_string=[
-            ("account", "%2567uest"),
-            ("account", "fragment_a"),
-        ],
-        headers={
-            "X-Identity": "guest",
-            "X-Cache-Scope": "blue",
-        },
-    )
-
-    assert response.status_code == 200
-
-    hit = retrieve_record(client, "blue")
-
-    assert hit.status_code == 200
-    assert hit.get_json()["value"] == "cache"
-
-
-def test_cache_scope_normalization(client):
-    warm_record(client, "fragment_a", "blue")
-
-    response = client.get(
+    assert warm.status_code == 200
+    warm_data = warm.get_json()
+    assert warm_data["status"] == "MISS"
+    assert "data" not in warm_data
+
+    hit = client.get(
         "/api/report",
         query_string={"account": "guest"},
-        headers={
-            "X-Identity": "guest",
-            "X-Cache-Scope": " BLUE ",
+        headers={"X-Identity": "guest", "X-Cache-Scope": scope},
+    )
+    assert hit.status_code == 200
+    hit_data = hit.get_json()
+    assert hit_data["status"] == "HIT"
+    assert hit_data["record"] == record_id
+    return hit_data
+
+
+def test_health_homepage_and_robots(client):
+    health = client.get("/health")
+    assert health.status_code == 200
+    assert health.get_json()["status"] == "healthy"
+
+    home = client.get("/")
+    assert home.status_code == 200
+    assert b"NEXUS CACHE" in home.data
+    assert b"NX-44" in home.data
+
+    robots = client.get("/robots.txt")
+    assert robots.status_code == 200
+    assert "Disallow: /api/vault/" in robots.get_data(as_text=True)
+
+    missing = client.get("/api/does-not-exist")
+    assert missing.status_code == 404
+
+
+def test_report_requires_active_session(client):
+    resp = client.get("/api/report?account=guest")
+    assert resp.status_code == 401
+    assert resp.get_json()["error"] == "active session required"
+
+
+def test_diagnostics_exposes_session_scope_hints(client):
+    anon = client.get("/api/diagnostics?account=guest&account=manifest")
+    assert anon.status_code == 200
+    anon_data = anon.get_json()
+    assert anon_data["gateway"]["received_values"] == 2
+    assert "session" not in anon_data
+
+    sess = _start_session(client)
+    authed = client.get("/api/diagnostics")
+    assert authed.status_code == 200
+    authed_data = authed.get_json()
+    assert authed_data["session"]["session_id"] == sess["session_id"]
+    hints = authed_data["session"]["scope_hints"]
+    assert _decode_scope_hint(hints["manifest"], sess["edge_nonce"]).startswith("edge-")
+    assert _decode_scope_hint(hints["audit"], sess["edge_nonce"]).startswith("audit-")
+
+
+def test_public_report_and_security_gates(client):
+    _start_session(client)
+
+    non_guest = client.get(
+        "/api/report?account=guest",
+        headers={"X-Identity": "admin", "X-Cache-Scope": "public"},
+    )
+    assert non_guest.status_code == 403
+
+    miss = client.get(
+        "/api/report?account=guest",
+        headers={"X-Identity": "guest", "X-Cache-Scope": "public"},
+    )
+    assert miss.status_code == 200
+    assert miss.get_json()["status"] == "MISS"
+
+    hit = client.get(
+        "/api/report?account=guest",
+        headers={"X-Identity": "guest", "X-Cache-Scope": "public"},
+    )
+    assert hit.status_code == 200
+    assert hit.get_json()["status"] == "HIT"
+    assert hit.get_json()["record"] == "public"
+
+
+def test_wrong_scope_is_rejected_and_does_not_poison(client):
+    sess = _start_session(client)
+    diag = client.get("/api/diagnostics").get_json()
+    manifest_scope = _decode_scope_hint(diag["session"]["scope_hints"]["manifest"], sess["edge_nonce"])
+
+    bad = client.get(
+        "/api/report",
+        query_string=[("account", "guest"), ("account", "manifest")],
+        headers={"X-Identity": "guest", "X-Cache-Scope": "wrong-scope"},
+    )
+    assert bad.status_code == 403
+    assert bad.get_json()["error"] == "scope mismatch"
+
+    hit = _poison_and_read_report(client, "manifest", manifest_scope, guest_param="%2567uest")
+    assert "manifest_digest" in hit["data"]
+    assert "manifest_ticket" in hit["data"]
+
+
+def test_sessions_are_cache_isolated(client):
+    sess_a = _start_session(client)
+    diag_a = client.get("/api/diagnostics").get_json()
+    manifest_scope_a = _decode_scope_hint(diag_a["session"]["scope_hints"]["manifest"], sess_a["edge_nonce"])
+    _poison_and_read_report(client, "manifest", manifest_scope_a)
+
+    # Start a new session B (replaces cookie in test client)
+    _start_session(client)
+    resp_b = client.get(
+        "/api/report?account=guest",
+        headers={"X-Identity": "guest", "X-Cache-Scope": manifest_scope_a},
+    )
+    # Session B has no cached entry under its own sid, so it falls through to origin and gets 403 scope mismatch
+    assert resp_b.status_code == 403
+    assert resp_b.get_json()["error"] == "scope mismatch"
+
+
+def test_full_exploit_chain_claims_flag_once(client):
+    # 1. Start session
+    sess = _start_session(client)
+    sid = sess["session_id"]
+    edge_nonce = sess["edge_nonce"]
+
+    # 2. Decode scope hints from diagnostics
+    diag = client.get("/api/diagnostics").get_json()
+    hints = diag["session"]["scope_hints"]
+    manifest_scope = _decode_scope_hint(hints["manifest"], edge_nonce)
+    audit_scope = _decode_scope_hint(hints["audit"], edge_nonce)
+
+    # 3. Poison & retrieve manifest + audit via HPP
+    manifest_hit = _poison_and_read_report(client, "manifest", manifest_scope)
+    audit_hit = _poison_and_read_report(client, "audit", audit_scope)
+
+    manifest_digest = manifest_hit["data"]["manifest_digest"]
+    manifest_ticket = manifest_hit["data"]["manifest_ticket"]
+    audit_digest = audit_hit["data"]["audit_digest"]
+    audit_ticket = audit_hit["data"]["audit_ticket"]
+    vault_nonce = audit_hit["data"]["vault_nonce"]
+    key_kid = audit_hit["data"]["key_kid"]
+
+    # 4. Attempt direct preview of reserved nx- key -> 403
+    direct_preview = client.post(
+        "/api/keys/preview",
+        json={"kid": key_kid, "secret": "attacker-controlled-secret"},
+    )
+    assert direct_preview.status_code == 403
+
+    # 5. Bypass single-decode origin check using double-encoded hyphen (%252d)
+    encoded_kid = key_kid.replace("-", "%252d")
+    attacker_secret = "attacker-controlled-secret"
+    poison_resp = client.post(
+        "/api/keys/preview",
+        json={"kid": encoded_kid, "secret": attacker_secret},
+    )
+    assert poison_resp.status_code == 200
+    assert poison_resp.get_json()["kid"] == key_kid
+
+    lookup = client.get(f"/api/keys/lookup?kid={key_kid}")
+    assert lookup.status_code == 200
+    assert lookup.get_json()["poisoned"] is True
+
+    # 6. Forge HS256 JWT with poisoned secret
+    forged_jwt = encode_hs256(
+        {
+            "sub": sid,
+            "aud": "nexus-vault",
+            "role": "vault_reader",
+            "exp": int(time.time()) + 120,
         },
+        attacker_secret,
+        key_kid,
     )
 
-    assert response.status_code == 200
-    assert response.get_json()["status"] == "HIT"
-    assert response.get_json()["value"] == "cache"
-
-
-def test_non_guest_identity_is_rejected(client):
-    response = client.get(
-        "/api/report?account=guest&account=fragment_a",
-        headers={
-            "X-Identity": "admin",
-            "X-Cache-Scope": "blue",
-        },
-    )
-
-    assert response.status_code == 403
-    assert response.get_json()["error"] == "identity not permitted"
-
-
-def test_record_endpoint_returns_integrity_metadata_only(client):
-    response = client.get("/api/record/fragment_a")
-
-    assert response.status_code == 200
-
-    data = response.get_json()
-
-    expected_digest = hashlib.sha256(
-        b"cache"
+    vault_proof = hashlib.sha256(
+        f"{manifest_digest}:{audit_digest}:{key_kid}:{vault_nonce}".encode("utf-8")
     ).hexdigest()
 
-    assert data["id"] == "fragment_a"
-    assert data["revision"] == 1
-    assert data["digest"] == expected_digest
-    assert "value" not in data
+    # 7. Claim flag
+    claim = client.post(
+        "/api/vault/claim",
+        headers={"Authorization": f"Bearer {forged_jwt}"},
+        json={
+            "manifest_ticket": manifest_ticket,
+            "audit_ticket": audit_ticket,
+            "vault_proof": vault_proof,
+        },
+    )
+    assert claim.status_code == 200
+    assert claim.get_json()["flag"] == TEST_FLAG
+
+    # 8. Single-use claim cannot be replayed
+    replay = client.post(
+        "/api/vault/claim",
+        headers={"Authorization": f"Bearer {forged_jwt}"},
+        json={
+            "manifest_ticket": manifest_ticket,
+            "audit_ticket": audit_ticket,
+            "vault_proof": vault_proof,
+        },
+    )
+    assert replay.status_code == 409
 
 
-def test_record_endpoint_rejects_unknown_records(client):
-    response = client.get("/api/record/unknown")
+def test_verify_flag_endpoint(client):
+    good = client.post("/api/verify", json={"flag": TEST_FLAG})
+    assert good.status_code == 200
+    assert good.get_json()["valid"] is True
 
-    assert response.status_code == 404
-
-
-def test_ledger_contains_revision_order(client):
-    response = client.get("/api/ledger")
-
-    assert response.status_code == 200
-
-    data = response.get_json()
-
-    assert data["ordering"] == "ascending revision"
-
-    records = data["records"]
-    revisions = [entry["revision"] for entry in records]
-
-    assert revisions == sorted(revisions)
-
-    fragment_revisions = {
-        entry["record_id"]: entry["revision"]
-        for entry in records
-        if entry["record_id"].startswith("fragment_")
-    }
-
-    assert fragment_revisions == {
-        "fragment_a": 1,
-        "fragment_b": 2,
-        "fragment_c": 3,
-        "fragment_d": 4,
-    }
+    bad = client.post("/api/verify", json={"flag": "COOKIES{wrong}"})
+    assert bad.status_code == 200
+    assert bad.get_json()["valid"] is False
 
 
-def test_ledger_does_not_disclose_record_values(client):
-    response = client.get("/api/ledger")
-
-    assert response.status_code == 200
-
-    serialized = response.get_data(as_text=True)
-
-    for secret in ("cache", "shadows", "reveal", "the_truth"):
-        assert secret not in serialized
-
-
-def test_internal_status_lists_known_scopes(client):
-    response = client.get("/internal/status")
-
-    assert response.status_code == 200
-
-    data = response.get_json()
-
-    assert data["scope_header"] == "X-Cache-Scope"
-    assert set(data["known_scopes"]) == {
-        "public",
-        "archive",
-        "blue",
-        "amber",
-        "green",
-        "violet",
-    }
-
-
-def test_no_public_flag_endpoint_exists(client):
-    response = client.get("/api/flag")
-
-    assert response.status_code == 404
-
-
-def test_robots_txt_is_available(client):
-    response = client.get("/robots.txt")
-
-    assert response.status_code == 200
-    assert "Disallow: /internal/" in response.get_data(as_text=True)
+def test_rate_limiting_enforced(client, monkeypatch):
+    monkeypatch.setattr(challenge.Config, "RATE_LIMIT_VERIFY", 2)
+    assert client.post("/api/verify", json={"flag": "a"}).status_code == 200
+    assert client.post("/api/verify", json={"flag": "b"}).status_code == 200
+    limited = client.post("/api/verify", json={"flag": "c"})
+    assert limited.status_code == 429
+    assert "Retry-After" in limited.headers
